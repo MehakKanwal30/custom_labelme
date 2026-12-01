@@ -176,8 +176,13 @@ Toggle. On each image switch, prefixes every annotation with `left_` or `right_`
 
 ---
 
+### Assign Label Colours
+**View > Assign Label Colours...** or the **Label Colours** button (main toolbar, next to Keep Hidden) opens a window listing your labels with their colours. Labels start with the normal automatic colours. Double-click a label to pick a colour, or drag labels up and down to rearrange the colours between them (the colours stay in place, the labels move). **Reset selected** / **Reset all** go back to the normal colours. Changes apply live to the image, the label lists, mask overlays and the Fixed JSON pane, and are remembered after you restart.
+
+---
+
 ### Keep Hidden
-`L` (toolbar + View menu) — uncheck a label in **Polygon Labels** and every shape with that label stays hidden on every image. Turn it off to show them again.
+`L` (toolbar + View menu) — opens a window listing your labels. Tick a label to hide it on every image. Ticked labels stay hidden: Show / Hide / Toggle Polygons and `G` never show them, only the other labels toggle. Untick a label (or click **Show all labels**) to bring it back. You can also tick it in **Polygon Labels** to unlock it. Not remembered after you restart.
 
 ---
 

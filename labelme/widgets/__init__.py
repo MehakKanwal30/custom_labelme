@@ -29,3 +29,5 @@ from .hu_view import HuView
 from .hu_window_dialog import HuWindowDialog
 from .dir_dialog import get_existing_directory
 from .dir_dialog import slim_file_dialog
+from .keep_hidden_dialog import KeepHiddenDialog
+from .label_colors_dialog import LabelColorsDialog

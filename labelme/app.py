@@ -41,6 +41,8 @@ from labelme.widgets import MaskLabelDialog
 from labelme.widgets import MirrorSnapDialog
 from labelme.widgets import ShrinkPolygonsDialog
 from labelme.widgets import HuView
+from labelme.widgets import KeepHiddenDialog
+from labelme.widgets import LabelColorsDialog
 from labelme.widgets import get_existing_directory
 from labelme.widgets import slim_file_dialog
 from labelme.widgets import HuWindowDialog
@@ -194,6 +196,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         #EDITED KEEP HIDDEN LABELS
         self._hidden_labels = set()
+        self._label_colors = {}  # user-assigned colours {label: (r, g, b)}
         self._syncing_label_visibility = False
         #END
 
@@ -782,14 +785,20 @@ class MainWindow(QtWidgets.QMainWindow):
         #EDITED KEEP HIDDEN LABELS
         keepHiddenLabels = action(
             self.tr("Keep\nHidden"),
-            self.toggleKeepHiddenLabels,
+            self.openKeepHiddenDialog,
             "L",
-            tip=self.tr("Labels you uncheck stay hidden on every image until this is turned off"),
+            tip=self.tr("Choose labels that stay hidden on every image (Show / Toggle Polygons won't show them)"),
             checkable=True,
             checked=False,
             enabled=True,
         )
         #END
+
+        assignColors = action(
+            self.tr("Assign Label Colours..."),
+            self.openLabelColorsDialog,
+            tip=self.tr("Choose or rearrange the colour each label is drawn with"),
+        )
 
         #EDITED ANNOTATION OPS
         deletePolygon = action(
@@ -1443,6 +1452,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 #END
                 #EDITED KEEP HIDDEN LABELS
                 keepHiddenLabels,
+                assignColors,
                 #END
                 #EDITED ANNOTATION OPS
                 None,
@@ -1575,6 +1585,20 @@ class MainWindow(QtWidgets.QMainWindow):
         keepHiddenWidget.setDefaultWidget(_khContainer)
         #END
 
+        # Label Colours: opens the Assign label colours window (main toolbar, next to Keep Hidden)
+        assignColorsWidget = QtWidgets.QWidgetAction(self)
+        _acContainer = QtWidgets.QWidget()
+        _acContainer.setFixedWidth(_OP_BTN_W)
+        _acLayout = QtWidgets.QVBoxLayout(_acContainer)
+        _acLayout.setContentsMargins(2, 1, 2, 1)
+        _acBtn = QtWidgets.QToolButton()
+        _acBtn.setDefaultAction(assignColors)
+        _acBtn.setText(self.tr("Label\nColours"))
+        _acBtn.setToolButtonStyle(Qt.ToolButtonTextOnly)  # type: ignore[attr-defined]
+        _acBtn.setFixedSize(_OP_BTN_W - 4, _keep_btn_h)
+        _acLayout.addWidget(_acBtn)
+        assignColorsWidget.setDefaultWidget(_acContainer)
+
         #EDITED SELECTED SHAPE PRIORITY
         selectedShapePriorityWidget = QtWidgets.QWidgetAction(self)
         _spContainer = QtWidgets.QWidget()
@@ -1625,6 +1649,7 @@ class MainWindow(QtWidgets.QMainWindow):
             keepBrightnessWidget,
             followMouseWidget,
             keepHiddenWidget,
+            assignColorsWidget,
             None,
             autoAdvanceWidget,
             None,
@@ -1680,6 +1705,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self.settings.remove(_key)
         self._hu_dicom_root = ""
         self._hu_low, self._hu_high, self._hu_offset = -500, 1300, 0
+        try:  # user-assigned label colours persist between sessions
+            self._label_colors = {
+                str(k): tuple(int(x) for x in v)
+                for k, v in json.loads(self.settings.value("labels/colors", "{}") or "{}").items()
+            }
+        except (ValueError, TypeError):
+            self._label_colors = {}
+        label_colors.set_overrides(self._label_colors)
         try:
             self._hu_presets = [
                 {"name": str(p["name"]), "low": int(p["low"]), "high": int(p["high"])}
@@ -2062,8 +2095,11 @@ class MainWindow(QtWidgets.QMainWindow):
     #END
 
     #EDITED KEEP HIDDEN LABELS
+    # self._hidden_labels = labels the user locked as hidden in the Keep Hidden window.
+    # They stay hidden on every image and Show / Hide / Toggle Polygons (and G) never show
+    # them; only unticking them in the window (or ticking them in Polygon Labels) does.
     def _keepHiddenLabelsOn(self):
-        return self.actions.keepHiddenLabels.isChecked()  # type: ignore[attr-defined]
+        return bool(self._hidden_labels)
 
     def _setLabelChecked(self, label, checked):
         # Programmatic check-state change for every item with this label;
@@ -2084,32 +2120,46 @@ class MainWindow(QtWidgets.QMainWindow):
             self._setLabelChecked(label, False)
 
     def _togglePolygonsFromUser(self, value):
-        # Hide/Show/Toggle Polygons actions: unlike G or image loads, these are
-        # the user choosing visibility, so Keep Hidden adopts the result.
+        # Hide/Show/Toggle Polygons actions. togglePolygons skips locked labels.
         self.togglePolygons(value)
-        if not self._keepHiddenLabelsOn() or self._hide_annotations:
-            return
-        self._hidden_labels = {
-            item.shape().label
-            for item in self.labelList
-            if item.checkState() == Qt.Unchecked  # type: ignore[attr-defined]
-        }
-        self._applyHiddenLabels()
 
-    def toggleKeepHiddenLabels(self, checked):
-        if checked:
-            # Seed from whatever is currently unchecked on this image.
-            self._hidden_labels = {
-                item.shape().label
-                for item in self.labelList
-                if item.checkState() == Qt.Unchecked  # type: ignore[attr-defined]
-            }
-            self._applyHiddenLabels()
+    def _knownLabels(self):
+        labels = {item.shape().label for item in self.labelList}
+        for i in range(self.uniqLabelList.count()):
+            text = self.uniqLabelList.item(i).data(Qt.UserRole)  # type: ignore[attr-defined]
+            if text:
+                labels.add(str(text))
+        return labels
+
+    def openKeepHiddenDialog(self, *_):
+        """Modeless window: tick a label to hide it everywhere, untick to show it."""
+        if getattr(self, "_keep_hidden_dialog", None) is None:
+            dlg = KeepHiddenDialog(self._knownLabels(), self._hidden_labels, self)
+            dlg.hiddenChanged.connect(self._setHiddenLabels)
+            self._keep_hidden_dialog = dlg
         else:
-            if not self._hide_annotations:
-                for label in self._hidden_labels:
-                    self._setLabelChecked(label, True)
-            self._hidden_labels = set()
+            self._keep_hidden_dialog.setLabels(self._knownLabels(), self._hidden_labels)
+        self._keep_hidden_dialog.show()
+        self._keep_hidden_dialog.raise_()
+        self._keep_hidden_dialog.activateWindow()
+        self._refreshKeepHiddenButton()
+
+    def _setHiddenLabels(self, labels):
+        new = set(labels)
+        old = self._hidden_labels
+        self._hidden_labels = new
+        for label in new - old:
+            self._setLabelChecked(label, False)
+        if not self._hide_annotations:
+            for label in old - new:
+                self._setLabelChecked(label, True)
+        self._refreshKeepHiddenButton()
+
+    def _refreshKeepHiddenButton(self):
+        """Button looks pressed while any label is locked hidden."""
+        act = self.actions.keepHiddenLabels  # type: ignore[attr-defined]
+        act.setChecked(bool(self._hidden_labels))
+        act.setText(self.tr("Keep\nHidden") + ("" if not self._hidden_labels else " (%d)" % len(self._hidden_labels)))
     #END
 
     #EDITED DARK MODE
@@ -2425,6 +2475,62 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._syncing_label_visibility = False
         #END
 
+    def _knownLabelsOrdered(self):
+        labels = []
+        for i in range(self.uniqLabelList.count()):
+            text = self.uniqLabelList.item(i).data(Qt.UserRole)  # type: ignore[attr-defined]
+            if text and str(text) not in labels:
+                labels.append(str(text))
+        for item in self.labelList:
+            if item.shape().label not in labels:
+                labels.append(item.shape().label)
+        for label in self._label_colors:
+            if label not in labels:
+                labels.append(label)
+        return labels
+
+    def openLabelColorsDialog(self, *_):
+        """Modeless window: pick or rearrange label colours; shapes recolour live."""
+        labels = self._knownLabelsOrdered()
+        current = {l: self._get_rgb_by_label(l) for l in labels}
+        defaults = {l: self._get_rgb_by_label(l, use_custom=False) for l in labels}
+        if getattr(self, "_label_colors_dialog", None) is None:
+            dlg = LabelColorsDialog(labels, current, defaults, self)
+            dlg.colorsChanged.connect(self._setLabelColors)
+            self._label_colors_dialog = dlg
+        else:
+            self._label_colors_dialog.setLabels(labels, current, defaults)
+        self._label_colors_dialog.show()
+        self._label_colors_dialog.raise_()
+        self._label_colors_dialog.activateWindow()
+
+    def _setLabelColors(self, overrides):
+        self._label_colors = {k: tuple(int(x) for x in v) for k, v in overrides.items()}
+        self.settings.setValue(
+            "labels/colors", json.dumps({k: list(v) for k, v in self._label_colors.items()}))
+        label_colors.set_overrides(self._label_colors)
+        self._refreshLabelColors()
+
+    def _refreshLabelColors(self):
+        """Recolour every shape, the label lists and the overlay / review panes."""
+        self._syncing_label_visibility = True  # setText below must not look like a user edit
+        try:
+            for item in self.labelList:
+                shape = item.shape()
+                self._update_shape_color(shape)
+                text = shape.label if shape.group_id is None else "{} ({})".format(shape.label, shape.group_id)
+                item.setText('{} <font color="#{:02x}{:02x}{:02x}">●</font>'.format(
+                    html.escape(text), *shape.fill_color.getRgb()[:3]))
+            for i in range(self.uniqLabelList.count()):
+                uitem = self.uniqLabelList.item(i)
+                label = uitem.data(Qt.UserRole)  # type: ignore[attr-defined]
+                if label:
+                    self.uniqLabelList.setItemLabel(uitem, str(label), self._get_rgb_by_label(str(label)))
+        finally:
+            self._syncing_label_visibility = False
+        self.canvas.update()
+        self._updateReferenceViews()  # Fixed JSON pane uses the same colours
+
     def _update_shape_color(self, shape):
         r, g, b = self._get_rgb_by_label(shape.label)
         shape.line_color = QtGui.QColor(r, g, b)
@@ -2434,7 +2540,9 @@ class MainWindow(QtWidgets.QMainWindow):
         shape.select_line_color = QtGui.QColor(255, 255, 255)
         shape.select_fill_color = QtGui.QColor(r, g, b, 155)
 
-    def _get_rgb_by_label(self, label):
+    def _get_rgb_by_label(self, label, use_custom=True):
+        if use_custom and label in self._label_colors:
+            return tuple(self._label_colors[label])
         if self._config["shape_color"] == "auto":
             item = self.uniqLabelList.findItemByLabel(label)
             if item is None:
@@ -2608,12 +2716,13 @@ class MainWindow(QtWidgets.QMainWindow):
         # remember it so the next image loads with the same labels hidden.
         if not changed or self._syncing_label_visibility or not self._keepHiddenLabelsOn():
             return
-        if not visible and shape.label not in self._hidden_labels:
-            self._hidden_labels.add(shape.label)
-            self._setLabelChecked(shape.label, False)
-        elif visible and shape.label in self._hidden_labels:
+        if visible and shape.label in self._hidden_labels:
+            # the user ticked a locked label in Polygon Labels: that unlocks it
             self._hidden_labels.discard(shape.label)
             self._setLabelChecked(shape.label, True)
+            if getattr(self, "_keep_hidden_dialog", None) is not None:
+                self._keep_hidden_dialog.setLabels(self._knownLabels(), self._hidden_labels)
+            self._refreshKeepHiddenButton()
         #END
 
     def labelOrderChanged(self):
@@ -2825,6 +2934,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._syncing_label_visibility = True
         try:
             for item in self.labelList:
+                if item.shape().label in self._hidden_labels:
+                    item.setCheckState(Qt.Unchecked)  # type: ignore[attr-defined]  # locked: never shown here
+                    continue
                 if value is None:
                     flag = item.checkState() == Qt.Unchecked  # type: ignore[attr-defined]
                 item.setCheckState(Qt.Checked if flag else Qt.Unchecked)  # type: ignore[attr-defined]

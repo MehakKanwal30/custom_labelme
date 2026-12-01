@@ -53,7 +53,18 @@ def kind_of(label):
     return canonical if canonical in FIXED else None
 
 
+_overrides = {}  # {label: (r, g, b)} chosen by the user in "Assign label colours"
+
+
+def set_overrides(mapping):
+    """Colours the user assigned; they win over the built-in scheme everywhere."""
+    _overrides.clear()
+    _overrides.update({k: tuple(int(x) for x in v) for k, v in mapping.items()})
+
+
 def label_rgb(label):
+    if label in _overrides:
+        return _overrides[label]
     kind = kind_of(label)
     return FIXED[kind] if kind else _palette_color(label.strip().lower())
 
