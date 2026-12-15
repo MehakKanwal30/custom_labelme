@@ -42,6 +42,10 @@ from labelme.widgets import MirrorSnapDialog
 from labelme.widgets import ShrinkPolygonsDialog
 from labelme.widgets import HuView
 from labelme.widgets import KeepHiddenDialog
+from labelme.widgets import PaneFrame
+from labelme.widgets import SpaceAsEnterFilter
+from labelme.widgets import CleanFolderDialog
+from labelme.widgets import PaneSplitter
 from labelme.widgets import LabelColorsDialog
 from labelme.widgets import get_existing_directory
 from labelme.widgets import slim_file_dialog
@@ -247,13 +251,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.maskView.hide()
         self.overlayView.hide()
         self.fixedView.hide()
-        self.viewSplitter = QtWidgets.QSplitter(Qt.Horizontal)  # type: ignore[attr-defined]
+        # Each pane sits in a PaneFrame with a title bar; drag a title bar onto
+        # another pane to reorder them. The order is remembered (view/pane_order).
+        self.viewSplitter = PaneSplitter(Qt.Horizontal)  # type: ignore[attr-defined]
         self.viewSplitter.setChildrenCollapsible(False)
-        self.viewSplitter.addWidget(scrollArea)
-        self.viewSplitter.addWidget(self.huView)
-        self.viewSplitter.addWidget(self.maskView)
-        self.viewSplitter.addWidget(self.overlayView)
-        self.viewSplitter.addWidget(self.fixedView)
+        for _key, _title, _w in (
+            ("image", self.tr("Image"), scrollArea),
+            ("hu", self.tr("HU window"), self.huView),
+            ("mask", self.tr("Mask"), self.maskView),
+            ("overlay", self.tr("Overlay"), self.overlayView),
+            ("fixed", self.tr("Fixed JSON"), self.fixedView),
+        ):
+            _frame = PaneFrame(_key, _title, _w)
+            _frame.setTitleBarVisible(False)  # shown once a second pane is open
+            self.viewSplitter.addWidget(_frame)
+        self.viewSplitter.orderChanged.connect(self._savePaneOrder)
         self.setCentralWidget(self.viewSplitter)
         for _bar in self.scrollBars.values():
             _bar.valueChanged.connect(lambda *_: self._syncReferenceViews())
@@ -1062,6 +1074,13 @@ class MainWindow(QtWidgets.QMainWindow):
         outputPathWidget.setDefaultWidget(_opContainer)
         self._mask_output_dir = ""
 
+        cleanFolderWidget, _ = _makeOneShotWidget(
+            self.tr("Clean Folder"),
+            self.tr("Delete the masks/, overlays/ and fixed/ folders labelme made for the open images "
+                    "(you pick which ones first)"),
+            self.cleanFolderOp,
+        )
+
         # Compare view toggles: Show Mask / Show Overlay beside the main image
         showViewsWidget = QtWidgets.QWidgetAction(self)
         _svContainer = QtWidgets.QWidget()
@@ -1117,6 +1136,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._hu_timer.setSingleShot(True)
         self._hu_timer.setInterval(40)
         self._hu_timer.timeout.connect(self._updateHuImage)
+        # Fixed JSON pane follows the overlay settings
+        self.overlayThicknessSpin.valueChanged.connect(self._refreshFixedView)
+        self.overlayHuCheck.toggled.connect(self._refreshFixedView)
+        self._fixed_timer = QtCore.QTimer(self)
+        self._fixed_timer.setSingleShot(True)
+        self._fixed_timer.setInterval(40)
+        self._fixed_timer.timeout.connect(self._refreshFixedView)
 
         # Mirror Snap: run button + small/big label boxes, then Confirm / Reject / Show Fixed
         mirrorSnapWidget = QtWidgets.QWidgetAction(self)
@@ -1354,6 +1380,12 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
         self.canvas.vertexSelected.connect(self.actions.removePoint.setEnabled)  # type: ignore[attr-defined]
+
+        # Space works as Enter in every labelme window (finish polygon, Pixel Paint,
+        # OK in dialogs). Text boxes, buttons/checkboxes and Remove Selected Point
+        # (Space in ~/.labelmerc, Edit mode over a point) keep their own Space.
+        self._spaceFilter = SpaceAsEnterFilter(self, keep=self._spaceKeepsShortcut)
+        QtWidgets.QApplication.instance().installEventFilter(self._spaceFilter)
 
         self.menus = utils.struct(
             file=self.menu(self.tr("&File")),
@@ -1624,6 +1656,7 @@ class MainWindow(QtWidgets.QMainWindow):
             generateMaskWidget,
             generateOverlayWidget,
             outputPathWidget,
+            cleanFolderWidget,
             None,
             showViewsWidget,
             huWidget,
@@ -1721,6 +1754,10 @@ class MainWindow(QtWidgets.QMainWindow):
         except (ValueError, TypeError, KeyError):
             self._hu_presets = []
         self._refreshHuButton()
+        try:  # pane order (Image / HU / Mask / Overlay / Fixed JSON) persists between sessions
+            self.viewSplitter.setOrder(json.loads(self.settings.value("view/pane_order", "[]") or "[]"))
+        except (ValueError, TypeError):
+            pass
         self.recentFiles = self.settings.value("recentFiles", []) or []
         size = self.settings.value("window/size", QtCore.QSize(600, 500))
         position = self.settings.value("window/position", QtCore.QPoint(0, 0))
@@ -3696,7 +3733,14 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.actions.deletePolygon.isChecked():  # type: ignore[attr-defined]
             return
         multi = self.actions.deletePolygonMulti.isChecked()  # type: ignore[attr-defined]
-        visible = self._shapes_in_viewport()
+        # Only shapes actually shown count: Keep Hidden labels and shapes
+        # unticked in Polygon Labels are left alone. Hide Annotations (G)
+        # hides everything, so under G only the Keep Hidden labels are skipped.
+        visible = [
+            s for s in self._shapes_in_viewport()
+            if s.label not in self._hidden_labels
+            and (self._hide_annotations or self.canvas.isVisible(s))
+        ]
         if not visible:
             return
         if not multi and len(visible) != 1:
@@ -3876,13 +3920,20 @@ class MainWindow(QtWidgets.QMainWindow):
         changed = state != getattr(self, "_refPaneState", (False, False, False, False))
         self._refPaneState = state
         # only equalise when panes are toggled; keep user-dragged widths on image changes
+        # title bars only matter when there is more than one pane to arrange
+        for _f in self.viewSplitter.frames():
+            _f.setTitleBarVisible(any(state))
         if any(state) and changed:
             n = 1 + sum(state)
             total = max(self.viewSplitter.width(), n)
-            self.viewSplitter.setSizes([total // n] + [total // n if on else 0 for on in state])
+            self.viewSplitter.setSizes(
+                [0 if f.isHidden() else total // n for f in self.viewSplitter.frames()])
         if not self.image.isNull() and self.zoomMode != self.MANUAL_ZOOM:
             QTimer.singleShot(0, self.adjustScale)
         QTimer.singleShot(0, self._syncReferenceViews)
+
+    def _savePaneOrder(self):
+        self.settings.setValue("view/pane_order", json.dumps(self.viewSplitter.order()))
 
     def _syncReferenceViews(self):
         views = (self.huView, self.maskView, self.overlayView, self.fixedView)
@@ -3934,11 +3985,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refreshHuButton()
         if self.showHuBtn.isChecked():
             self._hu_timer.start()  # coalesce rapid changes
+        if self.overlayHuCheck.isChecked():
+            self._fixed_timer.start()
 
     def _setHuOffset(self, offset):
         self._hu_offset = int(offset)
         if self.showHuBtn.isChecked():
             self._hu_timer.start()
+        if self.overlayHuCheck.isChecked():
+            self._fixed_timer.start()
 
     def _huPresetsChanged(self, presets):
         self._hu_presets = presets
@@ -3960,6 +4015,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._hu_dialog.setDicomRoot(d)
         if self.showHuBtn.isChecked():
             self._updateHuImage()
+        if self.overlayHuCheck.isChecked():
+            self._refreshFixedView()
         return True
 
     def _onShowHuToggled(self, checked):
@@ -4037,10 +4094,13 @@ class MainWindow(QtWidgets.QMainWindow):
     # ── Mirror Snap (fixed JSON review) ───────────────────────────────────────
 
     def _renderFixedPixmap(self):
-        """Current image with the polygons of its fixed JSON (or original if unchanged)."""
-        from labelme import mirror_snap
-        pm = QtGui.QPixmap(self.filename)
-        if pm.isNull():
+        """Current image with its fixed JSON (or the original when unchanged) drawn the
+        same way Generate Overlay draws it: polygons -> mask -> mask outlines, with the
+        same label values, colours, outline thickness and "Use HU window" background.
+        Done in memory; nothing is written."""
+        from labelme import mask_tools, mirror_snap
+        image = mask_tools._read_image(self.filename)
+        if image is None:
             return None, self.tr("Cannot read image")
         orig = mirror_snap.json_path_for(self.filename, self.output_dir or None)
         fixed = self._mirror_pending.get(orig)
@@ -4052,40 +4112,34 @@ class MainWindow(QtWidgets.QMainWindow):
                     shapes = json.load(fh).get("shapes", [])
             except (OSError, ValueError):
                 shapes = []
-        painter = QtGui.QPainter(pm)
-        painter.setRenderHint(QtGui.QPainter.Antialiasing)
-        colors = getattr(self, "_review_colors", None) or {}
-        only = getattr(self, "_review_filter", None)
-        top = getattr(self, "_review_top", None)
-        if only is not None:
-            shapes = [sh for sh in shapes if sh.get("label") in only]
-        if top is not None:  # draw this label last so it sits on top
-            shapes.sort(key=lambda sh: sh.get("label") == top)
-        for shape in shapes:
-            pts = [QtCore.QPointF(x, y) for x, y in shape.get("points", [])]
-            if not pts:
-                continue
-            label = shape.get("label", "")
-            color = colors.get(label)
-            if color is None:
-                color = QtGui.QColor(*label_colors.label_rgb(label))
-            painter.setPen(QtGui.QPen(color, 1.0))
-            kind = shape.get("shape_type", "polygon")
-            if kind == "rectangle" and len(pts) == 2:
-                painter.drawRect(QtCore.QRectF(pts[0], pts[1]).normalized())
-            elif kind == "polygon" and len(pts) >= 3:
-                painter.drawPolygon(QtGui.QPolygonF(pts))
-            else:
-                painter.drawPolyline(QtGui.QPolygonF(pts))
-            painter.setBrush(color)
-            for pt in pts:
-                painter.drawEllipse(pt, 0.7, 0.7)
-            painter.setBrush(QtCore.Qt.NoBrush)
+        loader, _note = self._overlayImageLoader()
+        if loader is not None:
+            alt = loader(self.filename)
+            if alt is not None and alt.shape[:2] == image.shape[:2]:
+                image = np.ascontiguousarray(alt)
+        values = self._overlayLabelValues({sh.get("label", "") for sh in shapes})
+        try:
+            out, _skipped = mask_tools.render_overlay(
+                image, shapes, values, self.overlayThicknessSpin.value(),
+                label_colors.value_colors(values))
+        except Exception as e:  # a malformed shape should not break the pane
+            logger.exception("Fixed JSON overlay failed")
+            return None, self.tr("Cannot draw fixed JSON: %s") % e
+        rgb = np.ascontiguousarray(out[..., ::-1])
+        h, w = rgb.shape[:2]
+        pm = QtGui.QPixmap.fromImage(
+            QtGui.QImage(rgb.data, w, h, 3 * w, QtGui.QImage.Format_RGB888).copy())
         if not fixed:
+            painter = QtGui.QPainter(pm)
             painter.setPen(QtGui.QColor(255, 255, 255))
             painter.drawText(6, 16, str(self.tr("unchanged (no fix needed)")))
-        painter.end()
+            painter.end()
         return pm, ""
+
+    def _refreshFixedView(self, *_):
+        """Redraw the Fixed JSON pane after an overlay setting changed."""
+        if not self.fixedView.isHidden():
+            self._updateFixedView()
 
     def _updateFixedView(self):
         if not self.filename:
@@ -4174,12 +4228,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if not res["pending"]:
             msg += self.tr("  Nothing to fix.")
         self._review_title = "Mirror Snap"
-        self._review_colors = None  # shared label colours (label_colors.py)
-        self._review_filter = {big, small}
-        self._review_top = big
         self._setMirrorPending(res["pending"], res["fixed_dirs"])
-        self.status(msg, 15000)
-        QtWidgets.QMessageBox.information(self, self.tr("Mirror Snap"), msg)
+        self._reportResult(self.tr("Mirror Snap"), msg, bool(res["failed"]))
 
     def splitPolygon(self, shape, i, j):
         """Cut one polygon into two along the line between its vertices i and j."""
@@ -4305,12 +4355,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if not res["pending"]:
             msg += self.tr("  Nothing to change.")
         self._review_title = "Shrink Polygons"
-        self._review_colors = None
-        self._review_filter = set(dlg.labels()) or None
-        self._review_top = None
         self._setMirrorPending(res["pending"], res["fixed_dirs"])
-        self.status(msg, 15000)
-        QtWidgets.QMessageBox.information(self, title, msg)
+        self._reportResult(title, msg, bool(res["failed"]))
 
     def mirrorConfirmOp(self):
         from labelme import mirror_snap
@@ -4337,6 +4383,20 @@ class MainWindow(QtWidgets.QMainWindow):
         mirror_snap.reject_fixed(self._mirror_fixed_dirs)
         self._setMirrorPending({}, set())
         self.status(self.tr("%s rejected: fixed/ removed, originals untouched") % getattr(self, "_review_title", ""), 10000)
+
+    def _spaceKeepsShortcut(self, widget):
+        """True when Space should run Remove Selected Point instead of acting as Enter."""
+        act = self.actions.removePoint  # type: ignore[attr-defined]
+        space = QtGui.QKeySequence(Qt.Key_Space)  # type: ignore[attr-defined]
+        return (act.isEnabled() and self.canvas.editing() and widget.window() is self
+                and any(seq == space for seq in act.shortcuts()))
+
+    def _reportResult(self, title, msg, problem):
+        """Summary always goes to the status bar; a popup only when something needs
+        attention (missing / unreadable / skipped files, HU fallback, errors)."""
+        self.status(msg.replace("\n", "  |  "), 15000)
+        if problem:
+            QtWidgets.QMessageBox.warning(self, title, msg)
 
     def _maskToolImages(self):
         """Images the app has loaded (recursive folder scan), or the single open file."""
@@ -4386,6 +4446,69 @@ class MainWindow(QtWidgets.QMainWindow):
             text, tip = self.tr("default: next to images"), self._defaultMaskOutputText()
         self.maskOutputLabel.setText(text)
         self.maskOutputLabel.setToolTip(tip)
+
+    def _cleanableFolders(self, images):
+        """Existing masks/, overlays/ and fixed/ folders for these images:
+        [(path, kind)]. Checks both the default place next to the images and the
+        current Output Path, so nothing is missed after changing it."""
+        from labelme import mask_tools, mirror_snap
+        json_dir = self.output_dir or None
+        roots = {""}
+        if self._mask_output_dir:
+            roots.add(self._mask_output_dir)
+        found = {}
+        for p in images:
+            for root in roots:
+                for kind in (mask_tools.MASKS_DIRNAME, mask_tools.OVERLAYS_DIRNAME):
+                    found.setdefault(osp.normpath(
+                        mask_tools.output_dir_for(p, kind, root, self.lastOpenDir)), kind)
+            found.setdefault(osp.normpath(osp.join(
+                osp.dirname(mirror_snap.json_path_for(p, json_dir)), mirror_snap.FIXED_DIRNAME)),
+                mirror_snap.FIXED_DIRNAME)
+        return [(d, k) for d, k in sorted(found.items()) if osp.isdir(d)]
+
+    def cleanFolderOp(self):
+        """Pick and delete the extra folders labelme made (masks/, overlays/, fixed/)."""
+        title = self.tr("Clean Folder")
+        images = list(self.imageList) or ([self.filename] if self.filename else [])
+        if not images:
+            QtWidgets.QMessageBox.information(
+                self, self.tr("No images"), self.tr("Open a folder of images first."))
+            return
+        QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)  # type: ignore[attr-defined]
+        try:
+            pending_dirs = {osp.normpath(d) for d in self._mirror_fixed_dirs} if self._mirror_pending else set()
+            entries = []
+            for d, kind in self._cleanableFolders(images):
+                count = sum(len(files) for _r, _d, files in os.walk(d))
+                if d in pending_dirs:
+                    kind += self.tr(", review pending")
+                entries.append((d, kind, count))
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        if not entries:
+            self.status(self.tr("Clean Folder: no masks/, overlays/ or fixed/ folders found"), 8000)
+            return
+        dlg = CleanFolderDialog(entries, self)
+        if dlg.exec_() != QtWidgets.QDialog.Accepted:
+            return
+        removed, errors = 0, []
+        for d in dlg.selected():
+            try:
+                shutil.rmtree(d)
+                removed += 1
+            except OSError as e:
+                errors.append("%s: %s" % (d, e))
+        if self._mirror_pending:
+            # drop review entries whose fixed/ file is gone
+            pending = {o: f for o, f in self._mirror_pending.items() if osp.exists(f)}
+            if pending != self._mirror_pending:
+                self._setMirrorPending(pending, {d for d in self._mirror_fixed_dirs if osp.isdir(d)})
+        self._updateReferenceViews()
+        msg = self.tr("Clean Folder: %d folder(s) deleted") % removed
+        if errors:
+            msg += self.tr("\n%d could not be deleted:\n%s") % (len(errors), "\n".join(errors[:5]))
+        self._reportResult(title, msg, bool(errors))
 
     def chooseMaskOutputPath(self):
         """Small dialog: shows the current/default output path, lets you browse or reset."""
@@ -4457,6 +4580,42 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings.setValue("mask/label_values", json.dumps(saved))
         return values
 
+    def _overlayImageLoader(self):
+        """(loader, note) for the "Use HU window" option of Generate Overlay; loader is
+        None when the PNG itself should be used."""
+        from labelme import hu_tools
+        if not self.overlayHuCheck.isChecked():
+            return None, ""
+        if hu_tools.is_default_window(self._hu_low, self._hu_high):
+            return None, self.tr("HU: no custom window set, used the normal images")
+        if not self._hu_dicom_root:
+            return None, self.tr("HU: no DICOM folder set (HU window dialog), used the normal images")
+        return hu_tools.make_image_loader(
+            self._hu_dicom_root, self._hu_low, self._hu_high, self._hu_offset), ""
+
+    def _overlayLabelValues(self, labels):
+        """{label: mask value} as Generate Mask would use them: the values of this
+        session's last mask run, else label_config defaults plus values remembered from
+        the mask value dialog. Labels still without a value get an unused one, so they
+        show up in the Fixed JSON pane instead of silently disappearing."""
+        from labelme import mask_tools
+        last = getattr(self, "_last_mask_label_values", None) or {}
+        values = mask_tools.default_label_values(labels)
+        try:
+            saved = json.loads(self.settings.value("mask/label_values", "{}") or "{}")
+        except (ValueError, TypeError):
+            saved = {}
+        for label in labels:
+            if last.get(label):
+                values[label] = int(last[label])
+            elif values[label] is None and saved.get(label):
+                values[label] = int(saved[label])
+        used = {v for v in values.values() if v}
+        free = (v for v in range(1, 256) if v not in used)
+        for label in sorted(l for l, v in values.items() if not v):
+            values[label] = next(free, 255)
+        return values
+
     def _runMaskGeneration(self, images, title):
         """Run mask generation with progress. Returns (result, summary) or (None, None) on error."""
         from labelme import mask_tools
@@ -4475,6 +4634,7 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.critical(self, title, str(e))
             return None, None
         res["label_values"] = label_values
+        self._last_mask_label_values = dict(label_values)  # Fixed JSON pane uses the same values
         msg = self.tr("Masks: %d of %d written (%d black, no JSON) in %d masks/ folder(s)") % (
             res["written"], res["total"], res["black"], len(res["out_dirs"]))
         if res["failed"]:
@@ -4484,6 +4644,11 @@ class MainWindow(QtWidgets.QMainWindow):
         if res["collisions"]:
             msg += self.tr("  %d image(s) skipped: same file name already written to the flat output folder") % len(res["collisions"])
         return res, msg
+
+    @staticmethod
+    def _maskProblem(res):
+        """Masks missing or labels left out (images without a JSON get a black mask: normal)."""
+        return bool(res["failed"] or res["collisions"] or res["skipped_labels"])
 
     def generateMasksOp(self):
         images = self._maskToolImages()
@@ -4496,8 +4661,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if res["cancelled"]:
             msg = self.tr("Cancelled. ") + msg
         self._updateReferenceViews()
-        self.status(msg, 15000)
-        QtWidgets.QMessageBox.information(self, title, msg)
+        self._reportResult(title, msg, self._maskProblem(res))
 
     def generateOverlayOp(self):
         """Always regenerate masks first, then draw overlays from those fresh masks."""
@@ -4511,19 +4675,11 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if maskRes["cancelled"]:
             self._updateReferenceViews()
-            QtWidgets.QMessageBox.information(self, title, self.tr("Cancelled during mask generation. ") + maskMsg)
+            self._reportResult(title, self.tr("Cancelled during mask generation. ") + maskMsg,
+                               self._maskProblem(maskRes))
             return
         # optional: draw on the HU-windowed DICOM instead of the PNG
-        from labelme import hu_tools
-        image_loader, hu_note = None, ""
-        if self.overlayHuCheck.isChecked():
-            if hu_tools.is_default_window(self._hu_low, self._hu_high):
-                hu_note = self.tr("HU: no custom window set, used the normal images")
-            elif not self._hu_dicom_root:
-                hu_note = self.tr("HU: no DICOM folder set (HU window dialog), used the normal images")
-            else:
-                image_loader = hu_tools.make_image_loader(
-                    self._hu_dicom_root, self._hu_low, self._hu_high, self._hu_offset)
+        image_loader, hu_note = self._overlayImageLoader()
         try:
             res = self._runWithProgress(
                 self.tr("Generating overlays"), mask_tools.generate_overlays, images,
@@ -4546,14 +4702,17 @@ class MainWindow(QtWidgets.QMainWindow):
             hu_note = self.tr("HU window %d .. %d used for %d image(s)") % (self._hu_low, self._hu_high, res["hu_used"])
             if res["hu_fallback"]:
                 hu_note += self.tr(", %d fell back to the normal image (no matching DICOM)") % res["hu_fallback"]
+        # asked for the HU window but (some) images could not use it
+        hu_problem = bool(hu_note) if image_loader is None else bool(res["hu_fallback"])
         if hu_note:
             msg += "\n" + hu_note
         if res["cancelled"]:
             msg = self.tr("Cancelled. ") + msg
         msg = maskMsg + "\n" + msg
         self._updateReferenceViews()
-        self.status(msg.replace("\n", "  |  "), 15000)
-        QtWidgets.QMessageBox.information(self, title, msg)
+        problem = (self._maskProblem(maskRes) or hu_problem
+                   or res["missing_masks"] or res["failed"] or res["collisions"])
+        self._reportResult(title, msg, bool(problem))
 
     def separateLRFolderOp(self):
         if self.dirty:

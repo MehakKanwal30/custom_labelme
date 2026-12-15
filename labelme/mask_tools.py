@@ -216,6 +216,18 @@ def _draw_outlines(image, mask, thickness, value_map=None):
     return np.clip(out + 0.5, 0, 255).astype(np.uint8)
 
 
+def render_overlay(image, shapes, label_values, thickness=1, value_map=None):
+    """Generate Mask + Generate Overlay for one image, in memory: the shapes are filled
+    into a mask exactly as generate_masks does, then the mask outlines are drawn exactly
+    as generate_overlays does. image is BGR (not modified). Returns (BGR image, skipped
+    labels). Used by the Fixed JSON pane so it matches the real overlays."""
+    h, w = image.shape[:2]
+    mask, skipped = _multiclass_mask(shapes, w, h, label_values)
+    # equal channels, same value generate_overlays reads back with IMREAD_GRAYSCALE
+    gray = np.ascontiguousarray(mask[..., 0])
+    return _draw_outlines(image.copy(), gray, thickness, value_map), skipped
+
+
 def generate_overlays(image_paths, thickness=1, progress=None, out_root=None, base_dir=None,
                       value_map=None, image_loader=None):
     """Draw outlines from <image dir>/masks onto each image -> <image dir>/overlays.

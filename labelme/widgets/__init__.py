@@ -31,3 +31,7 @@ from .dir_dialog import get_existing_directory
 from .dir_dialog import slim_file_dialog
 from .keep_hidden_dialog import KeepHiddenDialog
 from .label_colors_dialog import LabelColorsDialog
+from .pane_frame import PaneFrame
+from .pane_frame import PaneSplitter
+from .space_as_enter import SpaceAsEnterFilter
+from .clean_folder_dialog import CleanFolderDialog
